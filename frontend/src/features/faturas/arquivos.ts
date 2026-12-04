@@ -1,7 +1,7 @@
 import api from '@/lib/api';
 import { formatarDataEmissao, formatarDataHora } from '@/lib/formato';
 import { ROTULOS_DE_ORIGEM, documentoProtheus, empresaDaFatura, localDaFatura, type Fatura } from './fatura';
-import { SITUACOES } from './processamento';
+import { SITUACOES, foiLida } from './processamento';
 import type { LinhaDeFatura } from './ListaDeFaturas';
 
 function salvarArquivo(conteudo: Blob, nome: string) {
@@ -43,7 +43,7 @@ const COLUNAS: [string, (linha: LinhaDeFatura) => string | number | null | undef
   ['Demanda faturada (kW)', ({ fatura }) => numero(fatura.demandaFaturadaKw, 3)],
   ['Multa por ultrapassagem (R$)', ({ fatura }) => numero(fatura.multaUltrapassagem)],
   ['Reativo excedente (R$)', ({ fatura }) => numero(fatura.reativoExcedente)],
-  ['Valor (R$)', ({ fatura, situacao }) => (situacao === 'concluida' || situacao === 'divergente' ? numero(fatura.valorFatura) : '')],
+  ['Valor (R$)', ({ fatura, situacao }) => (foiLida(situacao) ? numero(fatura.valorFatura) : '')],
   ['Valor bruto no Protheus (R$)', ({ fatura }) => numero(fatura.valorBrutoProtheus)],
   ['Documento no Protheus', ({ fatura }) => documentoProtheus(fatura)?.documento],
   ['Recebida em', ({ fatura }) => formatarDataHora(fatura.createdAt)],

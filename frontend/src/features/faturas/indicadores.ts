@@ -1,6 +1,6 @@
 import { empresaDaFatura } from './fatura';
 import type { LinhaDeFatura } from './ListaDeFaturas';
-import { SITUACOES_COM_PROBLEMA } from './processamento';
+import { SITUACOES_COM_PROBLEMA, SITUACOES_PARA_CONFERIR, foiLida } from './processamento';
 
 export interface ResumoDoMes {
   recebidas: number;
@@ -19,7 +19,7 @@ function resumir(linhas: LinhaDeFatura[]): ResumoDoMes {
     resumo.recebidas += 1;
     if (fatura.origem === 'PROTHEUS') resumo.doProtheus += 1;
     else resumo.porLink += 1;
-    if (situacao === 'concluida' || situacao === 'divergente') {
+    if (foiLida(situacao)) {
       resumo.valor += fatura.valorFatura || 0;
       resumo.consumoKwh += fatura.consumoKwh || 0;
     }
@@ -49,7 +49,7 @@ export function resumoMensal(linhas: LinhaDeFatura[], agora: Date) {
 function valorPorEmpresa(linhas: LinhaDeFatura[]) {
   const totais = new Map<string, number>();
   for (const { fatura, situacao } of linhas) {
-    if (situacao !== 'concluida' && situacao !== 'divergente') continue;
+    if (!foiLida(situacao)) continue;
     const empresa = empresaDaFatura(fatura) || 'Empresa não informada';
     totais.set(empresa, (totais.get(empresa) ?? 0) + (fatura.valorFatura || 0));
   }
@@ -60,4 +60,4 @@ function valorPorEmpresa(linhas: LinhaDeFatura[]) {
 export const variacao = (atual: number, anterior: number) => (anterior > 0 ? ((atual - anterior) / anterior) * 100 : null);
 
 export const precisaDeAtencao = ({ situacao }: LinhaDeFatura) =>
-  SITUACOES_COM_PROBLEMA.includes(situacao) || situacao === 'divergente';
+  SITUACOES_COM_PROBLEMA.includes(situacao) || SITUACOES_PARA_CONFERIR.includes(situacao);

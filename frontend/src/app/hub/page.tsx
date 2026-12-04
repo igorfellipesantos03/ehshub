@@ -11,10 +11,10 @@ import { CabecalhoDePagina } from '@/components/ui/CabecalhoDePagina';
 import { Botao, classesDeBotao } from '@/components/ui/Botao';
 import { Indicador } from '@/components/ui/Indicador';
 import { Aviso, CarregandoArea, EstadoVazio } from '@/components/ui/Feedback';
-import { divergenciasComProtheus, empresaDaFatura, localDaFatura } from '@/features/faturas/fatura';
+import { dadosFaltando, divergenciasComProtheus, empresaDaFatura, localDaFatura } from '@/features/faturas/fatura';
 import type { LinhaDeFatura } from '@/features/faturas/ListaDeFaturas';
 import { PainelDeProcessamento } from '@/features/faturas/PainelDeProcessamento';
-import { situacaoDaFatura } from '@/features/faturas/processamento';
+import { SITUACOES_PARA_CONFERIR, foiLida, situacaoDaFatura } from '@/features/faturas/processamento';
 import { precisaDeAtencao, resumoMensal, variacao } from '@/features/faturas/indicadores';
 import { SeloDeOrigem, SeloDeSituacao } from '@/features/faturas/Selos';
 import { useFaturas } from '@/features/faturas/useFaturas';
@@ -77,8 +77,8 @@ function PainelAdministrativo({ aoGerarLink }: { aoGerarLink: () => void }) {
   );
 
   const abrirFatura = (id: string) => router.push(`/hub/invoices?fatura=${id}`);
-  const comErro = pendentes.filter(({ situacao }) => situacao !== 'divergente').length;
-  const divergentes = pendentes.length - comErro;
+  const comErro = pendentes.filter(({ situacao }) => !SITUACOES_PARA_CONFERIR.includes(situacao)).length;
+  const aConferir = pendentes.length - comErro;
   const { atual, anterior, nomeAtual, nomeAnterior } = mensal;
 
   return (
@@ -122,8 +122,8 @@ function PainelAdministrativo({ aoGerarLink }: { aoGerarLink: () => void }) {
               rotulo="Precisam de atenção"
               valor={formatarNumero(pendentes.length)}
               icone={pendentes.length > 0 ? AlertTriangle : CheckCircle2}
-              destaque={comErro > 0 ? 'perigo' : divergentes > 0 ? 'alerta' : 'tech'}
-              rodape={pendentes.length > 0 ? `${comErro} com erro · ${divergentes} divergentes` : 'Nenhuma pendência'}
+              destaque={comErro > 0 ? 'perigo' : aConferir > 0 ? 'alerta' : 'tech'}
+              rodape={pendentes.length > 0 ? `${comErro} com erro · ${aConferir} a conferir` : 'Nenhuma pendência'}
               onClick={() => router.push('/hub/invoices?visao=atencao')}
             />
           </div>
@@ -216,7 +216,7 @@ function PainelAdministrativo({ aoGerarLink }: { aoGerarLink: () => void }) {
                           {fatura.emitente || <span className="text-muted">{fatura.xmlFileName || '—'}</span>}
                         </td>
                         <td className="numero font-semibold text-white">
-                          {situacao === 'concluida' || situacao === 'divergente' ? formatarMoeda(fatura.valorFatura) : '—'}
+                          {foiLida(situacao) ? formatarMoeda(fatura.valorFatura) : '—'}
                         </td>
                         <td>
                           <SeloDeOrigem fatura={fatura} />
@@ -239,8 +239,10 @@ function PainelAdministrativo({ aoGerarLink }: { aoGerarLink: () => void }) {
 }
 
 function motivoDaPendencia({ fatura, situacao }: LinhaDeFatura) {
+  if (situacao === 'incompleta') return `Falta preencher: ${dadosFaltando(fatura).join(', ')}.`;
   if (situacao === 'divergente') return divergenciasComProtheus(fatura)[0];
   if (situacao === 'erro') return fatura.errorReason || 'Falha na leitura do arquivo.';
+  if (situacao === 'comSenha') return 'PDF protegido por senha: não foi possível ler.';
   if (situacao === 'parada') return 'O processamento começou e não terminou.';
   return 'A fila de processamento não anda.';
 }

@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { Aviso, Selo } from '@/components/ui/Feedback';
-import { empresaDaFatura, localDaFatura, type Fatura } from './fatura';
+import { empresaDaFatura, enviadaEm, localDaFatura, type Fatura } from './fatura';
 import { formatarEspera, type SituacaoDoProcessamento } from './processamento';
 import { SeloDeOrigem } from './Selos';
 
@@ -66,7 +66,7 @@ export function PainelDeProcessamento({ situacao, agora, abertoDeInicio = false 
             <ItemDaFila
               key={fatura.id}
               fatura={fatura}
-              situacao={`${indice + 1}º na fila · aguardando há ${formatarEspera(fatura.createdAt, agora)}`}
+              situacao={`${indice + 1}º na fila · aguardando há ${formatarEspera(enviadaEm(fatura), agora)}`}
             />
           ))}
         </ol>

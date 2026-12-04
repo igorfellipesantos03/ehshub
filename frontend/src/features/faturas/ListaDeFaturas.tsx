@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronsUpDown, Download } from 'lucide-react';
 import { BotaoDeIcone } from '@/components/ui/Botao';
 import { formatarDataEmissao, formatarDataHora, formatarMoeda } from '@/lib/formato';
 import { empresaDaFatura, emissaoIso, formatarConsumo, localDaFatura, type Fatura } from './fatura';
-import type { Situacao } from './processamento';
+import { foiLida, type Situacao } from './processamento';
 import { SeloDeOrigem, SeloDeSituacao } from './Selos';
 
 export interface LinhaDeFatura {
@@ -37,8 +37,6 @@ export function ordenarLinhas(linhas: LinhaDeFatura[], { campo, direcao }: Orden
   });
 }
 
-// Só faturas já lidas têm valor, consumo e emitente; as outras mostram o arquivo.
-const foiLida = (situacao: Situacao) => situacao === 'concluida' || situacao === 'divergente';
 
 interface TabelaProps {
   linhas: LinhaDeFatura[];

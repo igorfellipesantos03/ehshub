@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { XMLParser } from 'fast-xml-parser';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -6,6 +7,8 @@ import path from 'path';
 import prisma from '../utils/prisma';
 import { ENV } from '../config/env';
 import { getIo } from '../socket';
+import { reprocessarFatura } from '../services/reprocessamento';
+import { STATUS_PROTHEUS, avisarProtheusEmBreve, avisoAoProtheus } from '../services/protheusStatus';
 import { extrairDetalhesFatura } from '../utils/faturaDetalhes';
 
 // Configuração do parser de XML para capturar atributos e usar prefixo padrão
@@ -314,9 +317,32 @@ export const updateInvoice = async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Fatura não encontrada.' });
     }
 
+    // Campo editado à mão deixa de constar como "vindo do Protheus".
+    const editados: Record<string, unknown> = { emitente, faturaNumber, valorFatura, dataEmissao };
+    const camposDoProtheus = (existing.camposDoProtheus ?? []).filter(
+      (campo: string) => editados[campo] === undefined || String(editados[campo]) === String(existing[campo] ?? ''),
+    );
+
+    // Fatura com erro (ex.: PDF com senha) preenchida à mão: passa a concluída e o
+    // Protheus recebe "2", senão ele a reenviaria a cada varredura.
+    const preenchidaAMao = existing.status === 'ERRO_PROCESSAMENTO';
+
     const updated = await db.fatura.update({
       where: { id },
       data: {
+        camposDoProtheus,
+        // Salvar pelo Editar é a conferência: a leitura da IA deixa de valer e a
+        // fatura sai de "Divergente".
+        leituraDaIa: Prisma.DbNull,
+        ...(preenchidaAMao
+          ? {
+              status: 'CONCLUIDO',
+              progress: 100,
+              errorReason: null,
+              tipoErro: null,
+              ...avisoAoProtheus(existing, STATUS_PROTHEUS.SUCESSO),
+            }
+          : {}),
         emitente: emitente !== undefined ? emitente : existing.emitente,
         faturaNumber: faturaNumber !== undefined ? faturaNumber : existing.faturaNumber,
         valorFatura: valorFatura !== undefined ? parseFloat(String(valorFatura)) : existing.valorFatura,
@@ -326,6 +352,7 @@ export const updateInvoice = async (req: Request, res: Response) => {
       },
       include: { link: true },
     });
+    if (preenchidaAMao) avisarProtheusEmBreve();
 
     try {
       getIo().emit('invoice_updated', updated);
@@ -574,5 +601,79 @@ export const deleteSelectedLinks = async (req: Request, res: Response) => {
   } catch (err) {
     console.error('Erro ao deletar links em massa:', err);
     return res.status(500).json({ error: 'Erro ao deletar links.' });
+  }
+};
+
+// ── Reprocessar Fatura (Admin) ───────────────────────────────────
+// Manda de novo ao n8n uma fatura com erro ou presa, usando o PDF salvo, e
+// começa um ciclo novo de tentativas automáticas com o Protheus.
+// ── Reprocessar em Lote (Admin) ──────────────────────────────────
+//
+// Manda de novo ao n8n várias faturas com erro de uma vez (o envio sai 3 por vez,
+// pela fila do n8nPipeline). Só aceita ERRO_PROCESSAMENTO, para um clique duplo
+// não mandar duas vezes a mesma fatura, e pula as de PDF com senha: o mesmo
+// arquivo falharia de novo.
+const MAXIMO_POR_LOTE = 2000;
+
+export const reprocessInvoicesBatch = async (req: Request, res: Response) => {
+  const ids: string[] = Array.isArray(req.body?.ids)
+    ? [...new Set<string>(req.body.ids.filter((id: unknown): id is string => typeof id === 'string'))]
+    : [];
+
+  if (ids.length === 0) {
+    return res.status(400).json({ error: 'Informe as faturas a reprocessar.' });
+  }
+  if (ids.length > MAXIMO_POR_LOTE) {
+    return res.status(400).json({ error: `Reprocesse no máximo ${MAXIMO_POR_LOTE} faturas por vez.` });
+  }
+
+  try {
+    const faturas = await db.fatura.findMany({ where: { id: { in: ids }, status: 'ERRO_PROCESSAMENTO' } });
+
+    let reenviadas = 0;
+    let semArquivo = 0;
+    let comSenha = 0;
+    for (const fatura of faturas) {
+      if (fatura.tipoErro === 'PDF_COM_SENHA') {
+        comSenha++;
+        continue;
+      }
+      if (await reprocessarFatura(fatura)) reenviadas++;
+      else semArquivo++;
+    }
+    const ignoradas = ids.length - faturas.length; // já não estavam com erro
+
+    console.log(
+      `[Reprocessamento] Lote: ${reenviadas} reenviada(s), ${semArquivo} sem arquivo, ${comSenha} com senha, ${ignoradas} fora de erro.`,
+    );
+    return res.json({ reenviadas, semArquivo, comSenha, ignoradas });
+  } catch (err) {
+    console.error('Erro ao reprocessar faturas em lote:', err);
+    return res.status(500).json({ error: 'Erro ao reprocessar as faturas.' });
+  }
+};
+
+export const reprocessInvoice = async (req: Request, res: Response) => {
+  const { id } = req.params;
+
+  try {
+    const fatura = await db.fatura.findUnique({ where: { id } });
+    if (!fatura) {
+      return res.status(404).json({ error: 'Fatura não encontrada.' });
+    }
+    if (fatura.status !== 'ERRO_PROCESSAMENTO' && fatura.status !== 'PROCESSANDO') {
+      return res.status(409).json({ error: 'Só faturas com erro ou presas no processamento podem ser reprocessadas.' });
+    }
+
+    const atualizada = await reprocessarFatura(fatura);
+    if (!atualizada) {
+      return res.status(422).json({ error: 'O arquivo original desta fatura não está mais no servidor.' });
+    }
+
+    console.log(`[Reprocessamento] Fatura ${id} reenviada ao n8n manualmente.`);
+    return res.json(atualizada);
+  } catch (err) {
+    console.error('Erro ao reprocessar fatura:', err);
+    return res.status(500).json({ error: 'Erro ao reprocessar fatura.' });
   }
 };

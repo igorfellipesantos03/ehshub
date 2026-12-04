@@ -42,6 +42,8 @@ router.get('/invoice/uploads', authenticate, authorize(['ADMIN']), invoiceContro
 router.put('/invoice/:id', authenticate, authorize(['ADMIN']), invoiceController.updateInvoice);
 router.get('/invoice/:id/download', authenticate, authorize(['ADMIN']), invoiceController.downloadFile);
 router.delete('/invoice/:id', authenticate, authorize(['ADMIN']), invoiceController.deleteInvoice);
+router.post('/invoice/reprocessar-lote', authenticate, authorize(['ADMIN']), invoiceController.reprocessInvoicesBatch);
+router.post('/invoice/:id/reprocessar', authenticate, authorize(['ADMIN']), invoiceController.reprocessInvoice);
 
 // ── Pipeline PDF: Upload Assíncrono via n8n + TESS IA ───────────
 // Recebe o PDF, cria registro com status PROCESSANDO e dispara o n8n

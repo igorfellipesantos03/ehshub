@@ -24,6 +24,13 @@ export const ENV = {
   // Integração Protheus -> EHS HUB (faturas de energia do documento de entrada).
   // Sem valor padrão: sem o segredo no .env, as rotas da integração respondem 503.
   PROTHEUS_INTEGRATION_SECRET: process.env.PROTHEUS_INTEGRATION_SECRET as string,
+
+  // EHS HUB -> Protheus: aviso do resultado do processamento (F1_UEHSINT), pelo
+  // endpoint TLPP PUT /ehshub/faturas/status. Usuário de serviço do Protheus; sem
+  // ele os avisos ficam pendentes e são enviados quando for configurado.
+  PROTHEUS_REST_URL: process.env.PROTHEUS_REST_URL || `${process.env.PROTHEUS_BASE_URL || 'https://restauth.protheus.conasa.com'}/rest`,
+  PROTHEUS_EHS_USER: process.env.PROTHEUS_EHS_USER || '',
+  PROTHEUS_EHS_PASSWORD: process.env.PROTHEUS_EHS_PASSWORD || '',
 };
 
 // Sem valor padrão no código: um segredo escrito aqui vaza junto com o repositório.

@@ -3,7 +3,8 @@
 import { Suspense, useMemo, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Building2, Calendar, FileSpreadsheet, FileText, Inbox, Link2, MapPin, SearchX, X } from 'lucide-react';
+import { isAxiosError } from 'axios';
+import { Building2, Calendar, FileSpreadsheet, FileText, Inbox, Link2, ListFilter, MapPin, RefreshCw, SearchX, X } from 'lucide-react';
 import api from '@/lib/api';
 import { useUsuario } from '@/lib/sessao';
 import ModalGerarLink from '@/components/ui/ModalGerarLink';
@@ -34,7 +35,14 @@ import {
 import { GavetaDaFatura } from '@/features/faturas/GavetaDaFatura';
 import { ModalEditarFatura } from '@/features/faturas/ModalEditarFatura';
 import { PainelDeProcessamento } from '@/features/faturas/PainelDeProcessamento';
-import { situacaoDaFatura } from '@/features/faturas/processamento';
+import {
+  SITUACOES,
+  SITUACOES_COM_PROBLEMA,
+  SITUACOES_PARA_CONFERIR,
+  entraNoLote,
+  situacaoDaFatura,
+  type Situacao,
+} from '@/features/faturas/processamento';
 import { precisaDeAtencao } from '@/features/faturas/indicadores';
 import { baixarArquivoDaFatura, exportarCsv } from '@/features/faturas/arquivos';
 import { useFaturas } from '@/features/faturas/useFaturas';
@@ -48,6 +56,19 @@ const VISOES: Record<Visao, (linha: LinhaDeFatura) => boolean> = {
   atencao: precisaDeAtencao,
   processamento: ({ situacao }) => situacao === 'processando' || situacao === 'naFila',
 };
+
+// Ordem das situações no filtro de "Precisam de atenção".
+const SITUACOES_DE_ATENCAO: Situacao[] = [...SITUACOES_COM_PROBLEMA, ...SITUACOES_PARA_CONFERIR];
+
+interface ResultadoDoLote {
+  reenviadas: number;
+  semArquivo: number;
+  comSenha: number;
+  ignoradas: number;
+}
+
+const mensagemDaApi = (falha: unknown, padrao: string) =>
+  (isAxiosError(falha) && (falha.response?.data as { error?: string } | undefined)?.error) || padrao;
 
 const ehVisao = (valor: string | null): valor is Visao => valor !== null && valor in VISOES;
 
@@ -76,6 +97,7 @@ function Faturas() {
   const [empresa, setEmpresa] = useState<string | null>(null);
   const [local, setLocal] = useState<string | null>(null);
   const [origem, setOrigem] = useState<OrigemDaFatura | null>(null);
+  const [situacaoEscolhida, setSituacaoEscolhida] = useState<Situacao | null>(null);
   const [dataInicial, setDataInicial] = useState('');
   const [dataFinal, setDataFinal] = useState('');
   const [ordenacao, setOrdenacao] = useState<Ordenacao>({ campo: 'recebida', direcao: 'desc' });
@@ -87,6 +109,8 @@ function Faturas() {
   const [editando, setEditando] = useState<Fatura | null>(null);
   const [excluindo, setExcluindo] = useState<Fatura | null>(null);
   const [erroDeDownload, setErroDeDownload] = useState(false);
+  const [confirmandoLote, setConfirmandoLote] = useState(false);
+  const [resultadoDoLote, setResultadoDoLote] = useState<ResultadoDoLote | null>(null);
 
   // Qualquer mudança de filtro volta para a primeira página.
   function filtrar(aplicar: () => void) {
@@ -99,6 +123,20 @@ function Faturas() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['invoices'] });
       setEditando(null);
+    },
+  });
+
+  const reprocessar = useMutation({
+    mutationFn: async (id: string) => (await api.post(`/invoice/${id}/reprocessar`)).data,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['invoices'] }),
+  });
+
+  const reprocessarLote = useMutation({
+    mutationFn: async (ids: string[]) => (await api.post<ResultadoDoLote>('/invoice/reprocessar-lote', { ids })).data,
+    onSuccess: (resultado) => {
+      queryClient.invalidateQueries({ queryKey: ['invoices'] });
+      setResultadoDoLote(resultado);
+      setConfirmandoLote(false);
     },
   });
 
@@ -127,6 +165,25 @@ function Faturas() {
     [linhas],
   );
 
+  // Filtro de situação de "Precisam de atenção": só as que existem agora, com a
+  // contagem. Quando uma zera (ex.: todas as divergentes conferidas), some da lista.
+  const situacoesDeAtencao = useMemo(() => {
+    const contagens = new Map<Situacao, number>();
+    for (const linha of linhas) {
+      if (VISOES.atencao(linha)) contagens.set(linha.situacao, (contagens.get(linha.situacao) ?? 0) + 1);
+    }
+    return SITUACOES_DE_ATENCAO.filter((situacao) => contagens.has(situacao)).map((situacao) => ({
+      situacao,
+      rotulo: `${SITUACOES[situacao].rotulo} (${contagens.get(situacao)})`,
+    }));
+  }, [linhas]);
+
+  // A escolhida só vale na visão "atenção" e enquanto ainda tiver faturas.
+  const situacao =
+    visao === 'atencao' && situacoesDeAtencao.some((opcao) => opcao.situacao === situacaoEscolhida)
+      ? situacaoEscolhida
+      : null;
+
   const empresas = useMemo(() => [...new Set(linhas.map(({ fatura }) => empresaDaFatura(fatura)).filter(Boolean))].sort(), [linhas]);
 
   // Os locais dependem da empresa escolhida.
@@ -141,6 +198,7 @@ function Faturas() {
     const resultado = linhas.filter((linha) => {
       const { fatura } = linha;
       if (!VISOES[visao](linha)) return false;
+      if (situacao && linha.situacao !== situacao) return false;
       if (empresa && empresaDaFatura(fatura) !== empresa) return false;
       if (local && localDaFatura(fatura) !== local) return false;
       if (origem && fatura.origem !== origem) return false;
@@ -154,18 +212,25 @@ function Faturas() {
       return true;
     });
     return ordenarLinhas(resultado, ordenacao);
-  }, [linhas, visao, empresa, local, origem, dataInicial, dataFinal, busca, ordenacao]);
+  }, [linhas, visao, situacao, empresa, local, origem, dataInicial, dataFinal, busca, ordenacao]);
+
+  // "Reprocessar em lote": as faturas com erro na leitura que estão na lista filtrada (todas as páginas).
+  const doLote = useMemo(
+    () => (visao === 'atencao' ? filtradas.filter(({ fatura, situacao: s }) => entraNoLote(fatura, s)) : []),
+    [visao, filtradas],
+  );
 
   const totalDePaginas = Math.max(1, Math.ceil(filtradas.length / POR_PAGINA));
   const paginaAtual = Math.min(pagina, totalDePaginas);
   const daPagina = filtradas.slice((paginaAtual - 1) * POR_PAGINA, paginaAtual * POR_PAGINA);
 
   const vendo = linhas.find(({ fatura }) => fatura.id === vendoId) ?? null;
-  const temFiltro = Boolean(busca || empresa || local || origem || dataInicial || dataFinal);
+  const temFiltro = Boolean(busca || situacao || empresa || local || origem || dataInicial || dataFinal);
 
   function limparFiltros() {
     filtrar(() => {
       setBusca('');
+      setSituacaoEscolhida(null);
       setEmpresa(null);
       setLocal(null);
       setOrigem(null);
@@ -211,6 +276,8 @@ function Faturas() {
 
       {erroDeDownload && <Aviso tipo="erro">O arquivo desta fatura não está disponível para download.</Aviso>}
 
+      {resultadoDoLote && <ResumoDoLote resultado={resultadoDoLote} aoFechar={() => setResultadoDoLote(null)} />}
+
       <PainelDeProcessamento situacao={processamento} agora={agora} />
 
       <div className="card overflow-hidden">
@@ -242,6 +309,19 @@ function Faturas() {
             placeholder="Buscar emitente, nº, UC, documento…"
             className="w-full sm:w-72"
           />
+          {visao === 'atencao' && situacoesDeAtencao.length > 0 && (
+            <FiltroSuspenso
+              icone={ListFilter}
+              rotuloTodos="Situação"
+              opcoes={situacoesDeAtencao.map((opcao) => opcao.rotulo)}
+              valor={situacoesDeAtencao.find((opcao) => opcao.situacao === situacao)?.rotulo ?? null}
+              aoMudar={(rotulo) =>
+                filtrar(() =>
+                  setSituacaoEscolhida(situacoesDeAtencao.find((opcao) => opcao.rotulo === rotulo)?.situacao ?? null),
+                )
+              }
+            />
+          )}
           <FiltroSuspenso
             icone={Building2}
             rotuloTodos="Empresa"
@@ -310,7 +390,19 @@ function Faturas() {
               Limpar
             </button>
           )}
-          <span className="ml-auto text-xs tabular-nums text-muted">
+          {doLote.length > 0 && (
+            <Botao
+              icone={RefreshCw}
+              onClick={() => {
+                reprocessarLote.reset();
+                setConfirmandoLote(true);
+              }}
+              className="ml-auto"
+            >
+              Reprocessar com erro ({doLote.length})
+            </Botao>
+          )}
+          <span className={`${doLote.length > 0 ? '' : 'ml-auto '}text-xs tabular-nums text-muted`}>
             {filtradas.length} {filtradas.length === 1 ? 'fatura' : 'faturas'}
           </span>
         </div>
@@ -364,8 +456,18 @@ function Faturas() {
           fatura={vendo.fatura}
           situacao={vendo.situacao}
           agora={agora}
-          aoFechar={() => setVendoId(null)}
+          aoFechar={() => {
+            reprocessar.reset();
+            setVendoId(null);
+          }}
           aoBaixar={() => baixar(vendo.fatura)}
+          aoReprocessar={() => reprocessar.mutate(vendo.fatura.id)}
+          reprocessando={reprocessar.isPending}
+          erroAoReprocessar={
+            reprocessar.isError && reprocessar.variables === vendo.fatura.id
+              ? mensagemDaApi(reprocessar.error, 'Não foi possível reprocessar a fatura. Tente novamente.')
+              : null
+          }
           aoEditar={() => {
             salvar.reset();
             setEditando(vendo.fatura);
@@ -385,6 +487,27 @@ function Faturas() {
           salvando={salvar.isPending}
           erro={salvar.isError ? 'Não foi possível salvar as alterações. Tente novamente.' : null}
         />
+      )}
+
+      {confirmandoLote && (
+        <Confirmacao
+          titulo={`Reprocessar ${doLote.length} ${doLote.length === 1 ? 'fatura' : 'faturas'}?`}
+          rotuloConfirmar="Reprocessar"
+          aoConfirmar={() => reprocessarLote.mutate(doLote.map(({ fatura }) => fatura.id))}
+          aoFechar={() => setConfirmandoLote(false)}
+          carregando={reprocessarLote.isPending}
+          erro={
+            reprocessarLote.isError
+              ? mensagemDaApi(reprocessarLote.error, 'Não foi possível reprocessar as faturas. Tente novamente.')
+              : null
+          }
+        >
+          <p>
+            As faturas com <strong className="text-white">erro na leitura</strong> desta lista (com os filtros aplicados)
+            voltam para a fila do n8n, com o PDF que já está salvo. Elas aparecem em &quot;Em processamento&quot; até
+            terminar, o que pode levar um tempo. As de PDF com senha ficam de fora.
+          </p>
+        </Confirmacao>
       )}
 
       {excluindo && (
@@ -438,5 +561,31 @@ function Aba({ ativa, contagem, alerta = false, onClick, children }: AbaProps) {
       </span>
       {ativa && <span className="absolute inset-x-2 bottom-0 h-0.5 rounded-t bg-tech" aria-hidden="true" />}
     </button>
+  );
+}
+
+function ResumoDoLote({ resultado, aoFechar }: { resultado: ResultadoDoLote; aoFechar: () => void }) {
+  const { reenviadas, semArquivo, comSenha, ignoradas } = resultado;
+  const detalhes = [
+    semArquivo > 0 && `${semArquivo} sem o arquivo no servidor`,
+    comSenha > 0 && `${comSenha} com PDF protegido por senha`,
+    ignoradas > 0 && `${ignoradas} que já não estavam com erro`,
+  ].filter(Boolean);
+
+  return (
+    <div className="flex items-start gap-3">
+      <Aviso tipo={reenviadas > 0 ? 'sucesso' : 'alerta'} className="flex-1">
+        {reenviadas === 1 ? '1 fatura voltou' : `${reenviadas} faturas voltaram`} para a fila de processamento.
+        {detalhes.length > 0 && ` Ficaram de fora: ${detalhes.join(', ')}.`}
+      </Aviso>
+      <button
+        type="button"
+        onClick={aoFechar}
+        aria-label="Fechar aviso"
+        className="mt-2 rounded-control p-1 text-muted transition-colors hover:text-white"
+      >
+        <X className="h-4 w-4" aria-hidden="true" />
+      </button>
+    </div>
   );
 }

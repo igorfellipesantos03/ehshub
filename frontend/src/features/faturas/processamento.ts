@@ -1,5 +1,5 @@
 import type { TomDeSelo } from '@/components/ui/Feedback';
-import { divergenciasComProtheus, type Fatura } from './fatura';
+import { dadosFaltando, divergenciasComProtheus, enviadaEm, type Fatura } from './fatura';
 
 // Prazo para uma fatura sair da fila ou terminar depois de começar (OCR + IA).
 export const MINUTOS_PARA_TRAVAR = 10;
@@ -41,11 +41,11 @@ export function situacaoDoProcessamento(faturas: Fatura[], agora: Date): Situaca
     }
   }
 
-  naFila.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  naFila.sort((a, b) => new Date(enviadaEm(a)).getTime() - new Date(enviadaEm(b)).getTime());
 
   let filaParadaHa: number | null = null;
   if (naFila.length > 0) {
-    const desde = Math.max(ultimoInicio, new Date(naFila[0].createdAt).getTime());
+    const desde = Math.max(ultimoInicio, new Date(enviadaEm(naFila[0])).getTime());
     const minutos = minutosEntre(desde, agora);
     if (minutos > MINUTOS_PARA_TRAVAR) {
       filaParadaHa = Math.floor(minutos);
@@ -65,12 +65,23 @@ export const formatarEspera = (desde: string, agora: Date) => {
 };
 
 /** Em que pé a fatura está, do ponto de vista de quem confere. */
-export type Situacao = 'concluida' | 'divergente' | 'erro' | 'parada' | 'filaParada' | 'processando' | 'naFila';
+export type Situacao =
+  | 'concluida'
+  | 'divergente'
+  | 'incompleta'
+  | 'erro'
+  | 'comSenha'
+  | 'parada'
+  | 'filaParada'
+  | 'processando'
+  | 'naFila';
 
 export const SITUACOES: Record<Situacao, { rotulo: string; tom: TomDeSelo }> = {
   concluida: { rotulo: 'Concluída', tom: 'sucesso' },
   divergente: { rotulo: 'Divergente', tom: 'alerta' },
+  incompleta: { rotulo: 'Incompleta', tom: 'alerta' },
   erro: { rotulo: 'Erro na leitura', tom: 'perigo' },
+  comSenha: { rotulo: 'PDF com senha', tom: 'perigo' },
   parada: { rotulo: 'Processamento parado', tom: 'perigo' },
   filaParada: { rotulo: 'Fila parada', tom: 'perigo' },
   processando: { rotulo: 'Processando', tom: 'tech' },
@@ -78,13 +89,31 @@ export const SITUACOES: Record<Situacao, { rotulo: string; tom: TomDeSelo }> = {
 };
 
 export function situacaoDaFatura(fatura: Fatura, processamento: SituacaoDoProcessamento): Situacao {
-  if (fatura.status === 'ERRO_PROCESSAMENTO') return 'erro';
+  if (fatura.status === 'ERRO_PROCESSAMENTO') return fatura.tipoErro === 'PDF_COM_SENHA' ? 'comSenha' : 'erro';
   if (fatura.status === 'PROCESSANDO') {
     if (processamento.comProblema.has(fatura.id)) return fatura.processamentoIniciadoEm ? 'parada' : 'filaParada';
     return fatura.processamentoIniciadoEm ? 'processando' : 'naFila';
   }
   // CONCLUIDO (lida pela IA) ou MANUAL (XML lido direto no envio).
+  if (dadosFaltando(fatura).length > 0) return 'incompleta';
   return divergenciasComProtheus(fatura).length > 0 ? 'divergente' : 'concluida';
 }
 
-export const SITUACOES_COM_PROBLEMA: Situacao[] = ['erro', 'parada', 'filaParada'];
+export const SITUACOES_COM_PROBLEMA: Situacao[] = ['erro', 'comSenha', 'parada', 'filaParada'];
+
+/**
+ * Com erro ou presas: dá para mandar de novo ao n8n com o PDF salvo. PDF com
+ * senha não: o mesmo arquivo falharia de novo.
+ */
+export const podeReprocessar = (fatura: Fatura, situacao: Situacao) =>
+  Boolean(fatura.filePath) && situacao !== 'comSenha' && SITUACOES_COM_PROBLEMA.includes(situacao);
+
+/** Entram no "Reprocessar em lote": só as que deram erro (as presas a manutenção resolve). */
+export const entraNoLote = (fatura: Fatura, situacao: Situacao) =>
+  situacao === 'erro' && podeReprocessar(fatura, situacao);
+
+/** Lidas, mas que alguém precisa conferir ou completar. */
+export const SITUACOES_PARA_CONFERIR: Situacao[] = ['divergente', 'incompleta'];
+
+/** Já passaram pela leitura: têm valor, consumo e emitente (ou o que deu para ler). */
+export const foiLida = (situacao: Situacao) => situacao === 'concluida' || SITUACOES_PARA_CONFERIR.includes(situacao);

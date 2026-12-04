@@ -28,14 +28,27 @@ export interface Fatura {
   originalData?: Partial<Record<keyof Fatura, unknown>> | null;
   status: 'PROCESSANDO' | 'CONCLUIDO' | 'ERRO_PROCESSAMENTO' | 'MANUAL';
   errorReason?: string | null;
+  // Erro que pede tratamento próprio (hoje só "PDF_COM_SENHA").
+  tipoErro?: string | null;
   // Quando o n8n tirou a fatura da fila. Nulo enquanto ela espera no RabbitMQ.
   processamentoIniciadoEm?: string | null;
+  // Envios ao n8n neste ciclo e quando foi o último (a espera na fila conta dele).
+  tentativas?: number;
+  ultimoEnvioEm?: string | null;
+  // Campos gravados com o valor do documento de entrada do Protheus (fonte oficial).
+  camposDoProtheus?: string[];
+  // O que a IA leu do PDF nesses campos, só para conferência. Nulo depois que
+  // alguém confere a fatura e salva pelo Editar.
+  leituraDaIa?: LeituraDaIa | null;
   origem: OrigemDaFatura;
   // Só nas faturas do Protheus: empresa|filial|documento|serie|fornecedor|loja
   chaveProtheus?: string | null;
   valorBrutoProtheus?: number | null;
   emissaoProtheus?: string | null; // AAAA-MM-DD
   usuarioProtheus?: string | null;
+  // Fornecedor do documento de entrada (SA2): emitente de reserva quando a IA não o lê.
+  fornecedorProtheus?: string | null;
+  cnpjFornecedorProtheus?: string | null;
   createdAt: string;
   // Faturas vindas do Protheus não têm link de coleta.
   link?: {
@@ -51,10 +64,20 @@ export interface Fatura {
 
 export type OrigemDaFatura = 'LINK' | 'PROTHEUS';
 
+export interface LeituraDaIa {
+  emitente: string | null;
+  faturaNumber: string | null;
+  valorFatura: number;
+  dataEmissao: string | null;
+}
+
 export const ROTULOS_DE_ORIGEM: Record<OrigemDaFatura, string> = {
   LINK: 'Link de coleta',
   PROTHEUS: 'Protheus',
 };
+
+/** Desde quando a fatura espera na fila: o último envio ao n8n (reprocessar volta para o fim). */
+export const enviadaEm = (fatura: Fatura) => fatura.ultimoEnvioEm || fatura.createdAt;
 
 export const empresaDaFatura = (fatura: Fatura) => fatura.empresa || fatura.link?.empresa || '';
 export const localDaFatura = (fatura: Fatura) => fatura.local || fatura.link?.filial || '';
@@ -161,29 +184,90 @@ export const formatarDetalhe = (valor: unknown, tipo: TipoDeDetalhe) => {
 
 const formatarEmissaoIso = (iso: string) => iso.split('-').reverse().join('/');
 
+const textoVazio = (valor: string | null) => !valor || !valor.trim();
+
 /**
- * Diferenças entre o que a IA extraiu do PDF e o documento de entrada do
- * Protheus. Só faz sentido depois que a IA terminou.
+ * Dados principais que ficaram sem valor depois da leitura (a IA não achou, o
+ * arquivo não trazia e o Protheus não tinha). Nada disso trava o processamento:
+ * quem confere completa pelo "Editar".
+ */
+export const dadosFaltando = (fatura: Fatura) => {
+  const faltando: string[] = [];
+  if (fatura.status !== 'CONCLUIDO' && fatura.status !== 'MANUAL') return faltando;
+
+  if (textoVazio(fatura.emitente)) faltando.push('Emitente');
+  if (textoVazio(fatura.faturaNumber)) faltando.push('Número da fatura');
+  if (!(fatura.valorFatura > 0)) faltando.push('Valor');
+  if (textoVazio(fatura.dataEmissao)) faltando.push('Data de emissão');
+  // 0 vale: é fatura com consumo zerado (leitura anterior igual à atual).
+  if (fatura.consumoKwh === null || fatura.consumoKwh === undefined || fatura.consumoKwh < 0) {
+    faltando.push('Consumo (kWh)');
+  }
+
+  return faltando;
+};
+
+const ROTULOS_DOS_CAMPOS_DO_PROTHEUS: Record<string, string> = {
+  emitente: 'emitente',
+  faturaNumber: 'número',
+  valorFatura: 'valor',
+  dataEmissao: 'emissão',
+};
+
+/** Campos gravados com o valor do documento de entrada do Protheus, em ordem de leitura. */
+export const camposVindosDoProtheus = (fatura: Fatura) =>
+  (fatura.camposDoProtheus ?? []).map((campo) => ROTULOS_DOS_CAMPOS_DO_PROTHEUS[campo] ?? campo);
+
+// Valor lido no PDF pode diferir do Protheus por um dígito mal lido; acima disso
+// é provável que o PDF seja de outra nota.
+const LIMITE_DIFERENCA_VALOR = 0.05;
+// Mês de referência normal: o da emissão ou até 2 meses antes (ou 1 depois).
+const MESES_ANTES_DA_EMISSAO = 2;
+const MESES_DEPOIS_DA_EMISSAO = 1;
+
+// "MM/AAAA" -> nº de meses desde o ano 0, para comparar.
+const mesesDaReferencia = (referencia: string | null) => {
+  const partes = referencia?.match(/^(\d{2})\/(\d{4})$/);
+  return partes ? Number(partes[2]) * 12 + Number(partes[1]) : null;
+};
+
+const mesesDaEmissao = (data: string | null) => {
+  const iso = emissaoIso(data);
+  return iso ? Number(iso.slice(0, 4)) * 12 + Number(iso.slice(5, 7)) : null;
+};
+
+/**
+ * O que indica problema de verdade numa fatura do Protheus: PDF de outra nota ou
+ * erro no documento de entrada. Diferença pequena entre a IA e o Protheus não
+ * conta (o Protheus vale). Some depois que alguém confere e salva pelo Editar.
  */
 export const divergenciasComProtheus = (fatura: Fatura) => {
   const divergencias: string[] = [];
-  if (fatura.origem !== 'PROTHEUS' || fatura.status !== 'CONCLUIDO') return divergencias;
+  const lido = fatura.leituraDaIa;
+  if (fatura.origem !== 'PROTHEUS' || fatura.status !== 'CONCLUIDO' || !lido) return divergencias;
 
+  const valorProtheus = fatura.valorBrutoProtheus;
   if (
-    fatura.valorBrutoProtheus !== null &&
-    fatura.valorBrutoProtheus !== undefined &&
-    Math.abs(fatura.valorFatura - fatura.valorBrutoProtheus) >= 0.01
+    lido.valorFatura > 0 &&
+    valorProtheus &&
+    valorProtheus > 0 &&
+    Math.abs(lido.valorFatura - valorProtheus) / valorProtheus > LIMITE_DIFERENCA_VALOR
   ) {
     divergencias.push(
-      `Valor extraído (${formatarMoeda(fatura.valorFatura)}) diferente do valor bruto no Protheus (${formatarMoeda(fatura.valorBrutoProtheus)}).`,
+      `O valor lido no PDF (${formatarMoeda(lido.valorFatura)}) difere mais de 5% do valor no Protheus (${formatarMoeda(valorProtheus)}). Confira se o PDF anexado é desta nota.`,
     );
   }
 
-  const emissaoExtraida = emissaoIso(fatura.dataEmissao);
-  if (fatura.emissaoProtheus && emissaoExtraida && emissaoExtraida !== fatura.emissaoProtheus) {
-    divergencias.push(
-      `Emissão extraída (${formatarEmissaoIso(emissaoExtraida)}) diferente da emissão no Protheus (${formatarEmissaoIso(fatura.emissaoProtheus)}).`,
-    );
+  const referencia = mesesDaReferencia(fatura.mesReferencia);
+  const emissao = mesesDaEmissao(fatura.dataEmissao);
+  if (referencia !== null && emissao !== null) {
+    const distancia = emissao - referencia;
+    if (distancia > MESES_ANTES_DA_EMISSAO || distancia < -MESES_DEPOIS_DA_EMISSAO) {
+      const emissaoFormatada = formatarEmissaoIso(emissaoIso(fatura.dataEmissao)!);
+      divergencias.push(
+        `O mês de referência (${fatura.mesReferencia}) não combina com a emissão (${emissaoFormatada}). Confira o mês de referência lido do PDF ou a data no Protheus.`,
+      );
+    }
   }
 
   return divergencias;

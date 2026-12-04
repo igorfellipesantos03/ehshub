@@ -34,7 +34,9 @@ app.set('trust proxy', 1);
 // do mesmo IP do AppServer; tem limitador próprio, mais folgado.
 const protheusLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 1000,
+  // Uma varredura reenvia todas as notas pendentes (milhares). O freio existe só
+  // contra disparo descontrolado, não contra uma varredura normal.
+  max: 8000,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Muitas requisições da integração Protheus. Tente novamente mais tarde.' }
@@ -45,12 +47,29 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // ── Limitação de Taxa Global (Rate Limiting) ──────────────────
+// O webhook do n8n (callback de cada fatura) vem todo do mesmo IP e, numa
+// varredura do Protheus, são centenas em poucos minutos. Com o limite global
+// de 100/15min ele levava 429 ("too many requests") e a fatura ficava presa em
+// PROCESSANDO: o n8n lia o PDF mas não conseguia avisar o resultado. Fica fora
+// do limite global (já é protegido pelo x-webhook-secret) e tem o seu próprio,
+// bem mais folgado.
+const webhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 600,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Muitas requisições no webhook. Tente novamente em instantes.' }
+});
+app.use('/api/webhooks', webhookLimiter);
+
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutos
   max: 100, // Limite cada IP a 100 requisições por `window`
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Muitas requisições deste IP, tente novamente mais tarde.' }
+  message: { error: 'Muitas requisições deste IP, tente novamente mais tarde.' },
+  // O webhook do n8n tem o seu próprio limitador acima.
+  skip: (req) => req.path.startsWith('/webhooks/'),
 });
 
 // ── Limitação de Taxa Estrita para Autenticação ──────────────────
@@ -111,6 +130,7 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 });
 
 import { initSocket } from './socket';
+import { agendarManutencaoDoProcessamento } from './services/reprocessamento';
 
 const server = createServer(app);
 initSocket(server);
@@ -118,4 +138,5 @@ initSocket(server);
 // Inicialização do Servidor
 server.listen(Number(PORT), '0.0.0.0', () => {
   console.log(`🚀 Servidor pronto em http://0.0.0.0:${PORT}`);
+  agendarManutencaoDoProcessamento();
 });

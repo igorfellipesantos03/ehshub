@@ -1,17 +1,28 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import prisma from '../utils/prisma';
-import { FaturaStatus } from '@prisma/client';
+import { FaturaStatus, Prisma } from '@prisma/client';
 
 import { ENV } from '../config/env';
 import { getIo } from '../socket';
 import { extrairDetalhesFatura } from '../utils/faturaDetalhes';
 import { dispararPipelineN8n } from '../services/n8nPipeline';
+import { STATUS_PROTHEUS, avisarProtheusEmBreve, avisoAoProtheus } from '../services/protheusStatus';
+import { aplicarDadosDoProtheus } from '../utils/dadosDoProtheus';
 
 const db = prisma as any;
 
 // Token secreto compartilhado entre o n8n e o EHS HUB para proteger o callback
 const WEBHOOK_SECRET = ENV.N8N_WEBHOOK_SECRET;
+
+// O fluxo do n8n nem sempre manda aviso de progresso: a resposta final também
+// marca a saída da fila. Sem isso a fila parece parada enquanto anda, e as
+// faturas que esperam nela acabam encerradas como "presas".
+// Códigos de erro que o n8n pode mandar e a tela trata à parte.
+const TIPOS_DE_ERRO = ['PDF_COM_SENHA'];
+
+const saiuDaFila = (fatura: { processamentoIniciadoEm?: Date | null }) =>
+  fatura.processamentoIniciadoEm ? {} : { processamentoIniciadoEm: new Date() };
 
 // ── Upload Assíncrono de PDF para o Pipeline n8n ────────────────────
 //
@@ -55,6 +66,8 @@ export const uploadPdfParaN8n = async (req: Request, res: Response) => {
         linkId: link.id,
         status: FaturaStatus.PROCESSANDO,
         progress: 5, // Progresso inicial antes do n8n começar
+        tentativas: 1,
+        ultimoEnvioEm: new Date(),
       },
     });
 
@@ -118,6 +131,7 @@ export const callbackN8n = async (req: Request, res: Response) => {
     status,
     progress,
     errorReason,
+    codigoErro,
   } = req.body;
 
   if (!faturaId) {
@@ -165,8 +179,14 @@ export const callbackN8n = async (req: Request, res: Response) => {
         data: {
           status: 'ERRO_PROCESSAMENTO' as any,
           errorReason: errorReason ? String(errorReason) : 'Erro desconhecido no processamento.',
+          // Erro que pede tratamento próprio na tela (ex.: PDF com senha).
+          tipoErro: TIPOS_DE_ERRO.includes(codigoErro) ? codigoErro : null,
+          ...saiuDaFila(faturaExistente),
+          // No Protheus vira "4": a próxima varredura reenvia.
+          ...avisoAoProtheus(faturaExistente, STATUS_PROTHEUS.FALHA),
         },
       });
+      avisarProtheusEmBreve();
 
       try {
         getIo().emit('invoice_updated', faturaAtualizada);
@@ -185,25 +205,40 @@ export const callbackN8n = async (req: Request, res: Response) => {
     }
 
     // ── Conclusão com Sucesso (chamado pelo n8n ao finalizar com dados) ──
-    // 3. Atualizar os dados da Fatura com o resultado da TESS IA
-    const payloadExtraido = {
-      emitente: emitente ? String(emitente) : null,
-      dataEmissao: dataEmissao ? String(dataEmissao) : null,
-      faturaNumber: faturaNumber ? String(faturaNumber) : null,
+    // 3. Atualizar os dados da Fatura com o resultado da TESS IA.
+    // Nenhum campo é obrigatório. Nas faturas do Protheus, emitente, número,
+    // valor e emissão vêm do documento de entrada (fonte oficial) e o que a IA
+    // leu deles fica em leituraDaIa, só para conferência. O que nem a IA nem o
+    // Protheus têm fica em branco para a conferência ("Incompleta").
+    const texto = (valor: unknown) => (valor === null || valor === undefined ? '' : String(valor).trim());
+    const lidos = {
+      emitente: texto(emitente) || null,
+      dataEmissao: texto(dataEmissao) || null,
+      faturaNumber: texto(faturaNumber) || null,
       valorFatura: parseFloat(String(valorFatura)) || 0,
-      consumoKwh: consumoKwh ? parseFloat(String(consumoKwh)) : null,
+      // 0 é consumo zerado de verdade (leitura anterior = atual); vazio = não leu.
+      consumoKwh: texto(consumoKwh) && Number.isFinite(parseFloat(texto(consumoKwh))) ? parseFloat(texto(consumoKwh)) : null,
       ...extrairDetalhesFatura(req.body),
     };
+    const { dados: payloadExtraido, camposDoProtheus, leituraDaIa } = aplicarDadosDoProtheus(lidos, faturaExistente);
 
     const faturaAtualizada = await db.fatura.update({
       where: { id: faturaId },
       data: {
         ...payloadExtraido,
+        camposDoProtheus,
+        leituraDaIa: leituraDaIa ?? Prisma.DbNull,
         status: 'CONCLUIDO' as any,
         progress: 100,
-        originalData: payloadExtraido, // Salva o payload bruto como backup para o botão "Redefinir"
+        errorReason: null,
+        tipoErro: null,
+        ...saiuDaFila(faturaExistente),
+        originalData: payloadExtraido, // Backup para o botão "Redefinir" (já com o que veio do Protheus)
+        // No Protheus vira "2": extraída com sucesso.
+        ...avisoAoProtheus(faturaExistente, STATUS_PROTHEUS.SUCESSO),
       },
     });
+    avisarProtheusEmBreve();
 
     try {
       getIo().emit('invoice_updated', faturaAtualizada);

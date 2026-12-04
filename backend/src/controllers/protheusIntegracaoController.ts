@@ -8,10 +8,12 @@ import { getIo } from '../socket';
 import { UPLOADS_DIR } from '../config/multer';
 import { rotuloDaEmpresa } from '../utils/empresas';
 import { dispararPipelineN8n } from '../services/n8nPipeline';
+import { STATUS_PROTHEUS } from '../services/protheusStatus';
 import {
   documentoProtheusSchema,
   faturaProtheusSchema,
   type DocumentoProtheus,
+  type FaturaProtheus,
 } from '../utils/protheusSchemas';
 
 const db = prisma as any;
@@ -69,6 +71,31 @@ const emitir = (evento: string, dados: unknown) => {
   }
 };
 
+// Nome e CNPJ do fornecedor. Quando o Protheus manda vazio (fonte antiga, sem
+// A2_NOME/A2_CGC), usa o que já se sabe: o da própria fatura, ou o da fatura mais
+// recente do mesmo fornecedor (empresa + código + loja).
+const fornecedorDoEnvio = async (dados: FaturaProtheus, existente: any) => {
+  if (dados.nomeFornecedor) {
+    return { fornecedorProtheus: dados.nomeFornecedor, cnpjFornecedorProtheus: dados.cnpjFornecedor || null };
+  }
+  const conhecido =
+    existente?.fornecedorProtheus
+      ? existente
+      : await db.fatura.findFirst({
+          where: {
+            origem: 'PROTHEUS',
+            chaveProtheus: { startsWith: `${dados.empresa}|`, endsWith: `|${dados.fornecedor}|${dados.loja}` },
+            fornecedorProtheus: { not: null },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { fornecedorProtheus: true, cnpjFornecedorProtheus: true },
+        });
+  return {
+    fornecedorProtheus: conhecido?.fornecedorProtheus || null,
+    cnpjFornecedorProtheus: dados.cnpjFornecedor || conhecido?.cnpjFornecedorProtheus || null,
+  };
+};
+
 // ── POST /api/integracoes/protheus/faturas ─────────────────────────
 //
 // Recebe o PDF da fatura de energia anexado ao documento de entrada, grava e
@@ -98,11 +125,20 @@ export const receberFatura = async (req: Request, res: Response) => {
     const existente = await db.fatura.findUnique({ where: { chaveProtheus } });
 
     // Já recebida e em andamento ou concluída: devolve a mesma, sem duplicar.
+    // statusProtheus diz o que o Protheus grava no F1_UEHSINT (2 se já foi
+    // extraída, 1 se ainda está em andamento): esse caminho não recebe aviso depois.
     if (existente && existente.status !== 'ERRO_PROCESSAMENTO') {
+      const statusProtheus =
+        existente.status === 'PROCESSANDO' ? STATUS_PROTHEUS.EM_ANDAMENTO : STATUS_PROTHEUS.SUCESSO;
+      await db.fatura.update({
+        where: { id: existente.id },
+        data: { statusProtheus, statusProtheusPendente: false },
+      });
       return res.status(200).json({
         mensagem: 'Fatura já recebida anteriormente.',
         faturaId: existente.id,
         status: existente.status,
+        statusProtheus,
       });
     }
 
@@ -120,10 +156,18 @@ export const receberFatura = async (req: Request, res: Response) => {
       status: 'PROCESSANDO',
       progress: 5,
       errorReason: null,
+      tipoErro: null,
       processamentoIniciadoEm: null, // Reprocessamento volta para o fim da fila
+      ultimoEnvioEm: new Date(),
+      tentativas: (existente?.tentativas ?? 0) + 1,
+      camposDoProtheus: [],
+      // O próprio Protheus grava "1" ao receber esta resposta: nada a avisar agora.
+      statusProtheus: STATUS_PROTHEUS.EM_ANDAMENTO,
+      statusProtheusPendente: false,
       valorBrutoProtheus: dados.valorBruto,
       emissaoProtheus: emissaoIso(dados.emissao),
       usuarioProtheus: dados.usuario || null,
+      ...(await fornecedorDoEnvio(dados, existente)),
     };
 
     let fatura;
@@ -157,6 +201,7 @@ export const receberFatura = async (req: Request, res: Response) => {
           mensagem: 'Fatura já recebida anteriormente.',
           faturaId: criada?.id,
           status: criada?.status,
+          statusProtheus: STATUS_PROTHEUS.EM_ANDAMENTO,
         });
       }
       throw err;
@@ -176,6 +221,7 @@ export const receberFatura = async (req: Request, res: Response) => {
       mensagem: 'Fatura recebida. O processamento foi iniciado.',
       faturaId: fatura.id,
       status: 'PROCESSANDO',
+      statusProtheus: STATUS_PROTHEUS.EM_ANDAMENTO,
     });
   } catch (err) {
     console.error(`[Protheus] Erro ao receber a fatura ${chaveProtheus}:`, err);

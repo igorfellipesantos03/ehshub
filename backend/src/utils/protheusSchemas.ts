@@ -19,6 +19,9 @@ export const documentoProtheusSchema = z.object({
 export const faturaProtheusSchema = documentoProtheusSchema.extend({
   nomeFilial: textoOpcional,
   usuario: textoOpcional,
+  // Nome e CNPJ do fornecedor (SA2): emitente de reserva quando a IA não o lê do PDF.
+  nomeFornecedor: textoOpcional,
+  cnpjFornecedor: textoOpcional,
   emissao: z.string().trim().regex(/^\d{8}$/, 'emissao deve estar no formato AAAAMMDD'),
   valorBruto: z.number({ error: 'valorBruto deve ser numérico' }).nonnegative('valorBruto não pode ser negativo'),
   nomeArquivo: texto('nomeArquivo'),

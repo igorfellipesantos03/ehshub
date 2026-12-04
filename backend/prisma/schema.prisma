@@ -103,8 +103,24 @@ model Fatura {
   status       FaturaStatus @default(MANUAL) // Status do processamento
   progress     Int          @default(0)     // Progresso do pipeline n8n (0 a 100)
   errorReason  String?                      // Motivo do erro, se houver (ex: "Too many requests")
+  // Tipo do erro quando pede tratamento próprio na tela (hoje só "PDF_COM_SENHA").
+  tipoErro     String?
   // Quando o n8n tirou a fatura da fila e começou a processar. Nulo = ainda na fila.
   processamentoIniciadoEm DateTime?
+  // Quantas vezes foi mandada ao n8n e quando foi o último envio: a espera na fila conta dele.
+  tentativas    Int       @default(0)
+  ultimoEnvioEm DateTime?
+  // F1_UEHSINT que o EHS HUB avisa ao Protheus (1 = em andamento, 2 = extraída, 4 = falha).
+  // Pendente até o Protheus confirmar; o aviso é refeito a cada 10 min se ele estiver fora.
+  statusProtheus         String?
+  statusProtheusPendente Boolean  @default(false)
+  // Campos gravados com o valor do documento de entrada do Protheus (emitente,
+  // número, valor, emissão): nas faturas do Protheus ele é a fonte oficial.
+  camposDoProtheus       String[] @default([])
+  // O que a IA leu do PDF nesses mesmos campos, só para conferência: diferença
+  // grande indica PDF anexado na nota errada ou erro no Protheus. Vira nulo
+  // quando alguém confere a fatura e salva pelo Editar.
+  leituraDaIa            Json?
   // Faturas vindas do Protheus não têm link de coleta.
   linkId       String?
   link         LinkColeta?  @relation(fields: [linkId], references: [id])
@@ -115,6 +131,9 @@ model Fatura {
   valorBrutoProtheus Float?
   emissaoProtheus    String? // AAAA-MM-DD
   usuarioProtheus    String?
+  // Fornecedor do documento de entrada (SA2). Vira o emitente quando a IA não o lê da fatura.
+  fornecedorProtheus     String?
+  cnpjFornecedorProtheus String?
   originalData Json?        // Guarda os dados brutos recebidos pela IA
   createdAt    DateTime     @default(now())
 }
